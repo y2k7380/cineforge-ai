@@ -1,0 +1,20 @@
+# Runtime data & generated movies
+data/
+
+# Python virtual environment & caches
+backend/.venv/
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Frontend dependencies & build output
+frontend/node_modules/
+frontend/dist/
+
+# Temp & OS files
+.DS_Store
+*.tmp.*
+*.log

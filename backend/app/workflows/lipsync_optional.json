@@ -1,0 +1,38 @@
+{
+  "_cineforge_meta": {
+    "description": "Optional Lip-Sync Slot (LatentSync / Wav2Lip / MuseTalk compatible ComfyUI workflow)",
+    "placeholders": ["SOURCE_VIDEO", "DIALOGUE_AUDIO", "SEED", "FPS"]
+  },
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "{{SOURCE_VIDEO}}",
+      "force_rate": "{{FPS}}"
+    }
+  },
+  "2": {
+    "class_type": "LoadAudio",
+    "inputs": {
+      "audio": "{{DIALOGUE_AUDIO}}"
+    }
+  },
+  "3": {
+    "class_type": "LatentSyncNode",
+    "inputs": {
+      "images": ["1", 0],
+      "audio": ["2", 0],
+      "seed": "{{SEED}}",
+      "lips_expression": 1.2
+    }
+  },
+  "4": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["3", 0],
+      "audio": ["2", 0],
+      "frame_rate": "{{FPS}}",
+      "format": "video/h264-mp4",
+      "filename_prefix": "cineforge_lipsync"
+    }
+  }
+}

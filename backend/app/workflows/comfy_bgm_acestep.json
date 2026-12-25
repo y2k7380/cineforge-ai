@@ -1,0 +1,56 @@
+{
+  "_cineforge_meta": {
+    "description": "ACE-Step / ComfyUI Stereo Scene BGM Audio Workflow",
+    "placeholders": ["BGM_PROMPT", "DURATION_SEC", "SEED"]
+  },
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "ace_step_v1_3.5b.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "TextEncodeAceStepAudio",
+    "inputs": {
+      "clip": ["1", 1],
+      "tags": "{{BGM_PROMPT}}",
+      "lyrics": "[instrumental]"
+    }
+  },
+  "3": {
+    "class_type": "EmptyAceStepLatentAudio",
+    "inputs": {
+      "seconds": "{{DURATION_SEC}}",
+      "batch_size": 1
+    }
+  },
+  "4": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": "{{SEED}}",
+      "steps": 30,
+      "cfg": 5.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0,
+      "model": ["1", 0],
+      "positive": ["2", 0],
+      "negative": ["2", 0],
+      "latent_image": ["3", 0]
+    }
+  },
+  "5": {
+    "class_type": "VAEDecodeAudio",
+    "inputs": {
+      "samples": ["4", 0],
+      "vae": ["1", 2]
+    }
+  },
+  "6": {
+    "class_type": "SaveAudio",
+    "inputs": {
+      "audio": ["5", 0],
+      "filename_prefix": "cineforge_bgm"
+    }
+  }
+}
