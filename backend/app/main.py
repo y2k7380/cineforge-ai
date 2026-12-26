@@ -39,15 +39,18 @@ from app.db import (
     list_workflows,
     new_id,
     project_dir,
+    reset_workflow,
     save_settings,
     save_workflow,
     utc_now,
 )
 from app.estimator import estimate_production
 from app.models import (
+    AddShotRequest,
     CharacterUpdateRequest,
     CreateProjectRequest,
     EstimateRequest,
+    ReorderShotsRequest,
     ShotUpdateRequest,
     TestUrlRequest,
     UpgradeTierRequest,
@@ -178,6 +181,14 @@ async def api_save_workflow(name: str, req: WorkflowUpdateRequest) -> dict[str, 
     if name not in valid_names:
         raise HTTPException(status_code=404, detail=f"알 수 없는 워크플로우: {name}")
     return await save_workflow(name, req.template, req.node_mappings)
+
+
+@app.delete("/api/workflows/{name}")
+async def api_reset_workflow(name: str) -> dict[str, Any]:
+    valid_names = {w["name"] for w in WORKFLOW_NAMES}
+    if name not in valid_names:
+        raise HTTPException(status_code=404, detail=f"알 수 없는 워크플로우: {name}")
+    return await reset_workflow(name)
 
 
 @app.get("/api/projects")
@@ -345,6 +356,117 @@ async def api_regenerate_shot(
     updates = req.model_dump(exclude_none=True) if req else {}
     shot = await pipeline_manager.regenerate_shot(project_id, shot_id, updates=updates)
     return {"ok": True, "shot": shot}
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/reroll")
+async def api_reroll_shot(project_id: str, shot_id: str) -> dict[str, Any]:
+    try:
+        shot = await pipeline_manager.reroll_shot(project_id, shot_id)
+        return {"ok": True, "shot": shot}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/scenes/{scene_id}/shots")
+async def api_add_shot(project_id: str, scene_id: str, req: AddShotRequest) -> dict[str, Any]:
+    try:
+        shot = await pipeline_manager.add_shot(project_id, scene_id, req.model_dump())
+        return {"ok": True, "shot": shot}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/projects/{project_id}/shots/{shot_id}")
+async def api_delete_shot(project_id: str, shot_id: str) -> dict[str, Any]:
+    try:
+        return await pipeline_manager.delete_shot(project_id, shot_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/scenes/{scene_id}/reorder")
+async def api_reorder_scene_shots(
+    project_id: str, scene_id: str, req: ReorderShotsRequest
+) -> dict[str, Any]:
+    try:
+        shots = await pipeline_manager.reorder_scene_shots(project_id, scene_id, req.shot_ids)
+        return {"ok": True, "shots": shots}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}/script")
+async def api_get_project_script(project_id: str) -> dict[str, Any]:
+    project = await fetch_project_detail(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="프로젝트를 찾을 수 없습니다.")
+    char_map = {c["id"]: c for c in project["characters"]}
+    lines: list[str] = [
+        f"제목: {project['title']}",
+        f"로그라인: {project['logline']}",
+        f"포맷: {project['aspect_ratio']} · {project['style_preset']} · {project['quality_tier']}",
+        "",
+        "[등장인물]",
+    ]
+    for c in project["characters"]:
+        lines.append(f"- {c['name']} ({c['role']}): {c['bio_ko']}")
+    lines.append("")
+
+    scenes_out: list[dict[str, Any]] = []
+    for ch in project["chapters"]:
+        lines.append("=" * 56)
+        lines.append(f"{ch['title']}")
+        if ch.get("summary_ko"):
+            lines.append(f"  {ch['summary_ko']}")
+        lines.append("=" * 56)
+        lines.append("")
+        for sc in ch["scenes"]:
+            lines.append(f"S#{sc['idx']:02d}. {sc['title']} ({sc['time_of_day']} / {sc['mood']})")
+            lines.append("-" * 40)
+            shot_entries = []
+            for sh in sc["shots"]:
+                speaker = char_map.get(sh.get("speaker_character_id") or "")
+                sp_name = speaker["name"] if speaker else "해설"
+                code = f"S{sc['idx']:02d}-SH{sh['idx']:02d}"
+                lines.append(f"[{code} · #{sh['global_idx']:02d} · {sh['shot_type']} / {sh['camera_motion']} · {sh['duration_sec']:.1f}s]")
+                lines.append(f"  (지문) {sh['prompt_ko']}")
+                if sh.get("dialogue_text"):
+                    lines.append(f"  {sp_name}: {sh['dialogue_text']}")
+                lines.append("")
+                shot_entries.append(
+                    {
+                        "id": sh["id"],
+                        "code": code,
+                        "global_idx": sh["global_idx"],
+                        "shot_type": sh["shot_type"],
+                        "camera_motion": sh["camera_motion"],
+                        "duration_sec": sh["duration_sec"],
+                        "prompt_ko": sh["prompt_ko"],
+                        "speaker_name": sp_name,
+                        "dialogue_text": sh["dialogue_text"],
+                        "version": sh["version"],
+                    }
+                )
+            scenes_out.append(
+                {
+                    "chapter_idx": ch["idx"],
+                    "chapter_title": ch["title"],
+                    "scene_id": sc["id"],
+                    "scene_idx": sc["idx"],
+                    "title": sc["title"],
+                    "time_of_day": sc["time_of_day"],
+                    "mood": sc["mood"],
+                    "shots": shot_entries,
+                }
+            )
+    return {
+        "project_id": project["id"],
+        "title": project["title"],
+        "logline": project["logline"],
+        "characters": project["characters"],
+        "scenes": scenes_out,
+        "plain_text": "\n".join(lines).strip() + "\n",
+    }
 
 
 @app.patch("/api/projects/{project_id}/characters/{char_id}")

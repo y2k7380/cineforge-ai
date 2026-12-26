@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 from pathlib import Path
 from typing import Any
 
@@ -1076,6 +1077,302 @@ class PipelineManager:
             await self._log(project_id, "retry", f"폴백 샷 {count}개를 재시도 큐에 등록했습니다.")
             await self.start_project(project_id)
         return count
+
+
+    async def _renumber_project_shots(self, project_id: str) -> None:
+        async with get_db() as conn:
+            chapters = await (
+                await conn.execute("SELECT id FROM chapters WHERE project_id = ? ORDER BY idx ASC", (project_id,))
+            ).fetchall()
+            global_idx = 0
+            for ch in chapters:
+                scenes = await (
+                    await conn.execute(
+                        "SELECT id FROM scenes WHERE chapter_id = ? ORDER BY idx ASC", (ch["id"],)
+                    )
+                ).fetchall()
+                for sc in scenes:
+                    shots = await (
+                        await conn.execute(
+                            "SELECT id FROM shots WHERE scene_id = ? ORDER BY idx ASC, rowid ASC", (sc["id"],)
+                        )
+                    ).fetchall()
+                    for local_idx, sh in enumerate(shots, start=1):
+                        global_idx += 1
+                        await conn.execute(
+                            "UPDATE shots SET idx = ?, global_idx = ? WHERE id = ?",
+                            (local_idx, global_idx, sh["id"]),
+                        )
+            await conn.commit()
+
+    async def reroll_shot(self, project_id: str, shot_id: str) -> dict[str, Any]:
+        """Fast 1-click re-take with a guaranteed fresh random seed."""
+        existing = await self._fetch_shot(shot_id)
+        if not existing or existing["project_id"] != project_id:
+            raise ValueError("샷을 찾을 수 없습니다.")
+        cur_seed = int(existing.get("seed", 1))
+        new_seed = random.randint(1000, 999999)
+        while new_seed == cur_seed:
+            new_seed = random.randint(1000, 999999)
+        return await self.regenerate_shot(
+            project_id,
+            shot_id,
+            updates={"seed": new_seed, "auto_translate_prompt": False},
+        )
+
+    async def add_shot(self, project_id: str, scene_id: str, req_data: dict[str, Any]) -> dict[str, Any]:
+        """Insert a new shot into a scene, render ONLY that shot clip, and incrementally re-stitch chapter + master MP4."""
+        settings = await get_settings()
+        project = await fetch_project_detail(project_id)
+        if not project:
+            raise ValueError("프로젝트를 찾을 수 없습니다.")
+
+        target_chapter = None
+        target_scene = None
+        for ch in project["chapters"]:
+            for sc in ch["scenes"]:
+                if sc["id"] == scene_id:
+                    target_chapter = ch
+                    target_scene = sc
+                    break
+        if not target_chapter or not target_scene:
+            raise ValueError("씬을 찾을 수 없습니다.")
+
+        char_by_id = {c["id"]: c for c in project["characters"]}
+        loc_by_id = {l["id"]: l for l in project["locations"]}
+        style_info = STYLE_PRESETS.get(project["style_preset"], STYLE_PRESETS["cinematic_live"])
+
+        speaker_id = req_data.get("speaker_character_id") or None
+        if speaker_id and speaker_id not in char_by_id:
+            speaker_id = None
+        cast_ids = [speaker_id] if speaker_id else ([project["characters"][0]["id"]] if project["characters"] else [])
+        cast_dnas = [char_by_id[cid]["visual_dna_en"] for cid in cast_ids if cid in char_by_id]
+        loc_dna = loc_by_id.get(target_scene.get("location_id") or "", {}).get("visual_dna_en", "")
+
+        prompt_ko = str(req_data["prompt_ko"]).strip()
+        prompt_en = await translate_or_optimize_prompt(prompt_ko, project["style_preset"], cast_dnas, loc_dna, settings)
+
+        existing_shots = target_scene["shots"]
+        insert_after = req_data.get("insert_after_shot_id")
+        insert_pos = len(existing_shots)
+        if insert_after:
+            for i, sh in enumerate(existing_shots):
+                if sh["id"] == insert_after:
+                    insert_pos = i + 1
+                    break
+
+        shot_id = new_id("sh")
+        now = utc_now()
+        render_tier = req_data.get("render_tier") or project["quality_tier"]
+        seed = random.randint(1000, 999999)
+
+        # Shift subsequent shots in the scene to preserve insertion position cleanly
+        async with get_db() as conn:
+            await conn.execute(
+                "UPDATE shots SET idx = idx + 1 WHERE scene_id = ? AND idx >= ?",
+                (scene_id, insert_pos + 1),
+            )
+            await conn.execute(
+                """
+                INSERT INTO shots (
+                    id, project_id, chapter_id, scene_id, idx, global_idx,
+                    shot_type, camera_motion, prompt_ko, prompt_en, negative_prompt_en,
+                    character_ids_json, speaker_character_id, dialogue_text,
+                    duration_sec, seed, render_tier, chain_from_prev_frame, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?)
+                """,
+                (
+                    shot_id,
+                    project_id,
+                    target_chapter["id"],
+                    scene_id,
+                    insert_pos + 1,
+                    project["stats"]["shots"] + 1,
+                    req_data.get("shot_type") or "medium",
+                    req_data.get("camera_motion") or "zoom_in",
+                    prompt_ko,
+                    prompt_en,
+                    style_info["negative_prompt_en"],
+                    json.dumps(cast_ids),
+                    speaker_id,
+                    (req_data.get("dialogue_text") or "").strip(),
+                    float(req_data.get("duration_sec") or 5.5),
+                    seed,
+                    render_tier,
+                    now,
+                ),
+            )
+            await conn.commit()
+
+        await self._renumber_project_shots(project_id)
+        created_shot = await self._fetch_shot(shot_id)
+        assert created_shot is not None
+
+        pdir = project_dir(project_id)
+        ch_dir = pdir / "chapters" / f"ch_{target_chapter['idx']:02d}"
+        width, height = get_resolution(project["aspect_ratio"])
+        is_sim = settings.get("execution_mode", "simulator") != "live_gpu"
+        kf_wf = await get_workflow("flux_shot_keyframe_ref")
+        i2v_wf = await get_workflow("wan_i2v")
+        prev_clip_abs = (
+            _abs_media(project_id, existing_shots[insert_pos - 1].get("clip_path"))
+            if insert_pos > 0 and existing_shots
+            else None
+        )
+
+        await self._log(project_id, "edit", f"새 샷 #{created_shot['global_idx']} 추가 및 렌더링 시작...")
+        await self._render_single_shot(
+            project_id=project_id,
+            project=project,
+            ch_dir=ch_dir,
+            sc_row=target_scene,
+            sh_row=created_shot,
+            char_by_id=char_by_id,
+            loc_by_id=loc_by_id,
+            prev_clip_path=prev_clip_abs,
+            width=width,
+            height=height,
+            settings=settings,
+            kf_wf=kf_wf,
+            i2v_wf=i2v_wf,
+            is_sim=is_sim,
+            max_retries=int(settings.get("defaults", {}).get("max_retries", 2)),
+            force_rebuild_media=True,
+        )
+
+        ch_mp4 = ch_dir / f"chapter_{target_chapter['idx']:02d}.mp4"
+        ch_srt = ch_dir / f"chapter_{target_chapter['idx']:02d}.srt"
+        ch_vtt = ch_dir / f"chapter_{target_chapter['idx']:02d}.vtt"
+        bgm_vol = float(settings.get("bgm", {}).get("volume", 0.22))
+        ch_dur = await self._assemble_chapter_by_id(
+            project_id, target_chapter["id"], bool(project["burn_subtitles"]), bgm_vol, ch_mp4, ch_srt, ch_vtt
+        )
+        async with get_db() as conn:
+            await conn.execute(
+                "UPDATE chapters SET duration_sec = ?, updated_at = ? WHERE id = ?",
+                (ch_dur, utc_now(), target_chapter["id"]),
+            )
+            await conn.commit()
+        await self._assemble_master_from_db(project_id)
+        await self._log(project_id, "edit", f"새 샷 #{created_shot['global_idx']} 추가 및 마스터 MP4 재합성 완료.")
+        await event_bus.publish(project_id, "refresh", {"stage": "edit", "shot_id": shot_id})
+        return await self._fetch_shot(shot_id) or created_shot
+
+    async def delete_shot(self, project_id: str, shot_id: str) -> dict[str, Any]:
+        """Delete a shot, clean up its media files, renumber, and re-stitch chapter + master MP4 without re-rendering."""
+        settings = await get_settings()
+        project = await fetch_project_detail(project_id)
+        if not project:
+            raise ValueError("프로젝트를 찾을 수 없습니다.")
+
+        target_chapter = None
+        target_shot = None
+        for ch in project["chapters"]:
+            for sc in ch["scenes"]:
+                for sh in sc["shots"]:
+                    if sh["id"] == shot_id:
+                        target_chapter = ch
+                        target_shot = sh
+                        break
+        if not target_chapter or not target_shot:
+            raise ValueError("샷을 찾을 수 없습니다.")
+
+        ch_shot_count = sum(len(sc["shots"]) for sc in target_chapter["scenes"])
+        if ch_shot_count <= 1:
+            raise ValueError("챕터에는 최소 1개의 샷이 남아 있어야 합니다.")
+
+        # Delete shot files
+        for rel_key in ("keyframe_path", "audio_path", "raw_video_path", "clip_path"):
+            p = _abs_media(project_id, target_shot.get(rel_key))
+            if p and p.exists():
+                p.unlink(missing_ok=True)
+
+        async with get_db() as conn:
+            await conn.execute("DELETE FROM shots WHERE id = ? AND project_id = ?", (shot_id, project_id))
+            await conn.commit()
+
+        await self._renumber_project_shots(project_id)
+
+        pdir = project_dir(project_id)
+        ch_dir = pdir / "chapters" / f"ch_{target_chapter['idx']:02d}"
+        ch_mp4 = ch_dir / f"chapter_{target_chapter['idx']:02d}.mp4"
+        ch_srt = ch_dir / f"chapter_{target_chapter['idx']:02d}.srt"
+        ch_vtt = ch_dir / f"chapter_{target_chapter['idx']:02d}.vtt"
+        bgm_vol = float(settings.get("bgm", {}).get("volume", 0.22))
+        ch_dur = await self._assemble_chapter_by_id(
+            project_id, target_chapter["id"], bool(project["burn_subtitles"]), bgm_vol, ch_mp4, ch_srt, ch_vtt
+        )
+        async with get_db() as conn:
+            await conn.execute(
+                "UPDATE chapters SET duration_sec = ?, updated_at = ? WHERE id = ?",
+                (ch_dur, utc_now(), target_chapter["id"]),
+            )
+            await conn.commit()
+        await self._assemble_master_from_db(project_id)
+        await self._log(project_id, "edit", f"샷 #{target_shot['global_idx']} 삭제 및 마스터 MP4 재합성 완료.")
+        await event_bus.publish(project_id, "refresh", {"stage": "edit"})
+        return {"ok": True, "deleted_shot_id": shot_id}
+
+    async def reorder_scene_shots(
+        self, project_id: str, scene_id: str, ordered_shot_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """Reorder shots within a scene and instantly re-stitch chapter + master MP4 with zero re-rendering."""
+        settings = await get_settings()
+        project = await fetch_project_detail(project_id)
+        if not project:
+            raise ValueError("프로젝트를 찾을 수 없습니다.")
+
+        target_chapter = None
+        target_scene = None
+        for ch in project["chapters"]:
+            for sc in ch["scenes"]:
+                if sc["id"] == scene_id:
+                    target_chapter = ch
+                    target_scene = sc
+                    break
+        if not target_chapter or not target_scene:
+            raise ValueError("씬을 찾을 수 없습니다.")
+
+        existing_ids = [s["id"] for s in target_scene["shots"]]
+        if len(ordered_shot_ids) != len(existing_ids) or set(ordered_shot_ids) != set(existing_ids):
+            raise ValueError("재정렬할 샷 ID 목록이 현재 씬 구성과 일치하지 않습니다.")
+
+        now = utc_now()
+        async with get_db() as conn:
+            for new_idx, sid in enumerate(ordered_shot_ids, start=1):
+                await conn.execute(
+                    "UPDATE shots SET idx = ?, updated_at = ? WHERE id = ? AND scene_id = ?",
+                    (new_idx, now, sid, scene_id),
+                )
+            await conn.commit()
+
+        await self._renumber_project_shots(project_id)
+
+        pdir = project_dir(project_id)
+        ch_dir = pdir / "chapters" / f"ch_{target_chapter['idx']:02d}"
+        ch_mp4 = ch_dir / f"chapter_{target_chapter['idx']:02d}.mp4"
+        ch_srt = ch_dir / f"chapter_{target_chapter['idx']:02d}.srt"
+        ch_vtt = ch_dir / f"chapter_{target_chapter['idx']:02d}.vtt"
+        bgm_vol = float(settings.get("bgm", {}).get("volume", 0.22))
+        ch_dur = await self._assemble_chapter_by_id(
+            project_id, target_chapter["id"], bool(project["burn_subtitles"]), bgm_vol, ch_mp4, ch_srt, ch_vtt
+        )
+        async with get_db() as conn:
+            await conn.execute(
+                "UPDATE chapters SET duration_sec = ?, updated_at = ? WHERE id = ?",
+                (ch_dur, utc_now(), target_chapter["id"]),
+            )
+            await conn.commit()
+        await self._assemble_master_from_db(project_id)
+        await self._log(project_id, "edit", f"씬 '{target_scene['title']}' 샷 순서 변경 및 마스터 MP4 재합성 완료.")
+        await event_bus.publish(project_id, "refresh", {"stage": "edit"})
+
+        refreshed = await fetch_project_detail(project_id)
+        for ch in (refreshed or {}).get("chapters", []):
+            for sc in ch["scenes"]:
+                if sc["id"] == scene_id:
+                    return sc["shots"]
+        return []
 
 
 pipeline_manager = PipelineManager()

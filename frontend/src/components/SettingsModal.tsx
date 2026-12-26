@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Plus, Trash2, Upload, CheckCircle2, X, Activity } from 'lucide-react'
+import { Plus, Trash2, Upload, CheckCircle2, X, Activity, RotateCcw, ShieldCheck } from 'lucide-react'
 import { api } from '../api'
 import type { AppSettings, PresetsData, WorkflowInfo } from '../types'
 
@@ -13,6 +13,20 @@ interface SettingsModalProps {
 
 type SettingsTab = 'llm' | 'comfy' | 'workflows' | 'audio'
 
+const LLM_PRESETS = [
+  { label: 'Ollama 로컬', base_url: 'http://localhost:11434/v1', model: 'qwen2.5:14b' },
+  { label: 'LM Studio', base_url: 'http://localhost:1234/v1', model: 'local-model' },
+  { label: 'vLLM 서버', base_url: 'http://localhost:8001/v1', model: 'Qwen/Qwen2.5-14B-Instruct' },
+  { label: 'OpenAI API', base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  { label: 'Gemini OpenAI 호환', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-helium' },
+]
+
+interface CheckItem {
+  label: string
+  state: 'ok' | 'warn' | 'err'
+  detail: string
+}
+
 export function SettingsModal({ open, presets, settings, onClose, onSaved }: SettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -23,6 +37,8 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
   const [wfJsonText, setWfJsonText] = useState('')
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, { ok: boolean; message: string }>>({})
+  const [systemChecks, setSystemChecks] = useState<CheckItem[] | null>(null)
+  const [checkingAll, setCheckingAll] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -31,6 +47,7 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
     if (open) {
       setDraft(JSON.parse(JSON.stringify(settings)) as AppSettings)
       setMsg(null)
+      setSystemChecks(null)
       api
         .getWorkflows()
         .then((res) => {
@@ -56,12 +73,8 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
       const r = dlg.getBoundingClientRect()
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
     }
-    const onDown = (e: PointerEvent) => {
-      pressedOutside = outside(e)
-    }
-    const onUp = (e: PointerEvent) => {
-      if (pressedOutside && outside(e)) dlg.close()
-    }
+    const onDown = (e: PointerEvent) => { pressedOutside = outside(e) }
+    const onUp = (e: PointerEvent) => { if (pressedOutside && outside(e)) dlg.close() }
     dlg.addEventListener('pointerdown', onDown)
     dlg.addEventListener('pointerup', onUp)
     return () => {
@@ -86,6 +99,55 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
       setMsg({ ok: false, text: err instanceof Error ? err.message : '저장 실패' })
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleRunSystemCheck = async () => {
+    setCheckingAll(true)
+    setMsg(null)
+    try {
+      const [health, ttsRes, comfyRes, llmRes] = await Promise.all([
+        api.health(),
+        api.testTts(presets.voices[0]?.id || 'ko-KR-InJoonNeural'),
+        draft.execution_mode === 'live_gpu' ? api.testComfyui() : Promise.resolve(null),
+        draft.llm.mode === 'openai_compat'
+          ? api.testLlm({ base_url: draft.llm.base_url, api_key: draft.llm.api_key, model: draft.llm.model })
+          : Promise.resolve(null),
+      ])
+
+      const checks: CheckItem[] = [
+        {
+          label: 'FFmpeg & 자막 폰트',
+          state: health.ffmpeg && health.ffprobe && health.font_sans_kr ? 'ok' : 'err',
+          detail: health.ffmpeg && health.font_sans_kr ? 'H.264 · AAC · Noto Sans KR 정상' : 'FFmpeg 또는 한글 폰트 누락',
+        },
+        {
+          label: '시나리오 LLM',
+          state: llmRes ? (llmRes.ok ? 'ok' : 'err') : 'ok',
+          detail: llmRes ? llmRes.message : '내장 시뮬레이터 LLM 대기',
+        },
+        {
+          label: 'ComfyUI GPU 노드',
+          state: comfyRes
+            ? comfyRes.nodes.some((n) => n.ok)
+              ? 'ok'
+              : 'warn'
+            : 'ok',
+          detail: comfyRes
+            ? `${comfyRes.nodes.filter((n) => n.ok).length}/${comfyRes.nodes.length}대 연결`
+            : '시뮬레이터 모드 (GPU 불필요)',
+        },
+        {
+          label: '한국어 TTS 음성',
+          state: ttsRes.ok ? 'ok' : 'warn',
+          detail: ttsRes.message,
+        },
+      ]
+      setSystemChecks(checks)
+    } catch (err) {
+      setMsg({ ok: false, text: `점검 실패: ${String(err)}` })
+    } finally {
+      setCheckingAll(false)
     }
   }
 
@@ -132,6 +194,17 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
     }
   }
 
+  const handleResetWf = async () => {
+    try {
+      const restored = await api.resetWorkflow(selectedWfName)
+      setWorkflows((prev) => prev.map((w) => (w.name === restored.name ? { ...w, ...restored } : w)))
+      setWfJsonText(JSON.stringify(restored.template, null, 2))
+      setMsg({ ok: true, text: `워크플로우 '${selectedWfName}'을(를) 기본 템플릿으로 복원했습니다.` })
+    } catch (err) {
+      setMsg({ ok: false, text: String(err) })
+    }
+  }
+
   const handleUploadWfFile = async (file: File | undefined) => {
     if (!file) return
     const text = await file.text()
@@ -145,6 +218,8 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
     setMsg({ ok: res.ok, text: res.message })
   }
 
+  const activeWf = workflows.find((w) => w.name === selectedWfName)
+
   return (
     <dialog
       ref={dialogRef}
@@ -156,12 +231,37 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
     >
       <div className="dialog-header">
         <h1 id="settings-title">엔진 설정 — LLM · ComfyUI GPU · 오디오</h1>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={handleClose} aria-label="닫기">
-          <X size={18} />
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            id="settings-system-check-btn"
+            disabled={checkingAll}
+            onClick={handleRunSystemCheck}
+          >
+            <ShieldCheck size={14} />
+            {checkingAll ? '점검 중...' : '전체 시스템 점검'}
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={handleClose} aria-label="닫기">
+            <X size={18} />
+          </button>
+        </div>
       </div>
 
       <div className="dialog-body">
+        {systemChecks && (
+          <div className="readiness-grid" aria-live="polite">
+            {systemChecks.map((item) => (
+              <div key={item.label} className={`readiness-item ${item.state}`}>
+                <strong style={{ color: item.state === 'ok' ? 'var(--status-ready)' : item.state === 'warn' ? 'var(--status-warn)' : 'var(--status-error)' }}>
+                  {item.label}
+                </strong>
+                <span style={{ color: 'var(--text-secondary)', fontSize: '0.74rem' }}>{item.detail}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="ws-tabs" role="tablist">
           <button type="button" role="tab" aria-selected={tab === 'llm'} className={`ws-tab ${tab === 'llm' ? 'active' : ''}`} onClick={() => setTab('llm')}>
             실행 모드 & LLM
@@ -202,6 +302,27 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
                   <span className="choice-title">자체 GPU Live 모드 (ComfyUI + Ollama)</span>
                   <span className="choice-desc">연결된 OpenAI 호환 LLM 및 ComfyUI 노드로 실제 AI 영상을 생성합니다.</span>
                 </button>
+              </div>
+            </div>
+
+            <div className="field">
+              <span className="field-label">원클릭 LLM 서버 프리셋</span>
+              <div className="preset-chip-row">
+                {LLM_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className="sample-chip"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        llm: { ...draft.llm, mode: 'openai_compat', base_url: p.base_url, model: p.model },
+                      })
+                    }
+                  >
+                    {p.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -361,10 +482,10 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
 
         {tab === 'workflows' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <select
                 className="select"
-                style={{ maxWidth: 320 }}
+                style={{ maxWidth: 300 }}
                 value={selectedWfName}
                 onChange={(e) => handleSelectWf(e.target.value)}
                 aria-label="워크플로우 템플릿 선택"
@@ -388,6 +509,11 @@ export function SettingsModal({ open, presets, settings, onClose, onSaved }: Set
               <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveWf}>
                 <CheckCircle2 size={13} /> 워크플로우 저장
               </button>
+              {activeWf?.is_custom && (
+                <button type="button" className="btn btn-secondary btn-sm" id="wf-reset-btn" onClick={handleResetWf}>
+                  <RotateCcw size={13} /> 기본값 복원
+                </button>
+              )}
             </div>
             <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
               치환 토큰: <code>{'{{PROMPT}}'}</code>, <code>{'{{NEGATIVE_PROMPT}}'}</code>, <code>{'{{SEED}}'}</code>,{' '}

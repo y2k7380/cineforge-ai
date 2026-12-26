@@ -1,11 +1,12 @@
-import { useMemo, useRef, useState } from 'react'
-import { Download, Film, Sparkles, Edit3 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Download, Film, Sparkles, Edit3, RefreshCw } from 'lucide-react'
 import { mediaUrl } from '../api'
 import type { ProjectDetail, ShotItem } from '../types'
 
 interface CinemaPlayerProps {
   project: ProjectDetail
   onEditShot: (shot: ShotItem) => void
+  onRerollShot: (shot: ShotItem) => Promise<void>
   onUpgradeAll: () => void
 }
 
@@ -15,11 +16,14 @@ function formatSec(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
-export function CinemaPlayer({ project, onEditShot, onUpgradeAll }: CinemaPlayerProps) {
+export function CinemaPlayer({ project, onEditShot, onRerollShot, onUpgradeAll }: CinemaPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const markerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const [selectedSource, setSelectedSource] = useState<string>('master')
   const [activeShotId, setActiveShotId] = useState<string | null>(null)
+  const [rerolling, setRerolling] = useState(false)
 
+  const charMap = useMemo(() => new Map(project.characters.map((c) => [c.id, c])), [project.characters])
   const selectedChapter = project.chapters.find((c) => c.id === selectedSource)
   const videoRel =
     selectedSource === 'master' ? project.master_video_path : selectedChapter?.video_path ?? null
@@ -32,40 +36,92 @@ export function CinemaPlayer({ project, onEditShot, onUpgradeAll }: CinemaPlayer
 
   const markers = useMemo(() => {
     const targetChapters = selectedSource === 'master' ? project.chapters : selectedChapter ? [selectedChapter] : []
-    const items: { shot: ShotItem; startSec: number; sceneTitle: string }[] = []
+    const items: { shot: ShotItem; startSec: number; endSec: number; code: string }[] = []
     let cursor = 0
     for (const ch of targetChapters) {
       for (const sc of ch.scenes) {
         for (const sh of sc.shots) {
-          items.push({ shot: sh, startSec: cursor, sceneTitle: sc.title })
-          cursor += sh.duration_sec || 5
+          const dur = sh.duration_sec || 5
+          items.push({
+            shot: sh,
+            startSec: cursor,
+            endSec: cursor + dur,
+            code: `S${String(sc.idx).padStart(2, '0')}-SH${String(sh.idx).padStart(2, '0')}`,
+          })
+          cursor += dur
         }
       }
     }
     return items
   }, [project.chapters, selectedSource, selectedChapter])
 
-  const jumpToShot = (shot: ShotItem, startSec: number) => {
+  const currentMarker = useMemo(() => {
+    if (activeShotId) {
+      const m = markers.find((x) => x.shot.id === activeShotId)
+      if (m) return m
+    }
+    return markers[0] || null
+  }, [activeShotId, markers])
+
+  const jumpToShot = useCallback((shot: ShotItem, startSec: number) => {
     setActiveShotId(shot.id)
     if (videoRef.current) {
       videoRef.current.currentTime = startSec
       videoRef.current.play().catch(() => {})
     }
+    markerRefs.current[shot.id]?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+  }, [])
+
+  const handleTimeUpdate = () => {
+    const t = videoRef.current?.currentTime ?? 0
+    const found = markers.find((m) => t >= m.startSec - 0.05 && t < m.endSec) || markers[markers.length - 1]
+    if (found && found.shot.id !== activeShotId) {
+      setActiveShotId(found.shot.id)
+    }
   }
 
-  const handleEditCurrentShot = () => {
-    if (activeShotId) {
-      const m = markers.find((x) => x.shot.id === activeShotId)
-      if (m) {
-        onEditShot(m.shot)
-        return
+  // Keyboard shortcuts: Space play/pause, Left/Right shot jump, E edit active shot
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return
+
+      if (e.code === 'Space' && videoRef.current) {
+        e.preventDefault()
+        if (videoRef.current.paused) videoRef.current.play().catch(() => {})
+        else videoRef.current.pause()
+      } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && markers.length > 0) {
+        e.preventDefault()
+        const idx = markers.findIndex((m) => m.shot.id === currentMarker?.shot.id)
+        const nextIdx =
+          e.key === 'ArrowRight'
+            ? Math.min(markers.length - 1, (idx < 0 ? 0 : idx) + 1)
+            : Math.max(0, (idx < 0 ? 0 : idx) - 1)
+        const target = markers[nextIdx]
+        if (target) jumpToShot(target.shot, target.startSec)
+      } else if ((e.key === 'e' || e.key === 'E') && currentMarker) {
+        e.preventDefault()
+        onEditShot(currentMarker.shot)
       }
     }
-    const t = videoRef.current?.currentTime ?? 0
-    const found =
-      [...markers].reverse().find((m) => t >= m.startSec - 0.1) || markers[0]
-    if (found) onEditShot(found.shot)
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [markers, currentMarker, jumpToShot, onEditShot])
+
+  const handleQuickReroll = async () => {
+    if (!currentMarker || rerolling) return
+    setRerolling(true)
+    try {
+      await onRerollShot(currentMarker.shot)
+    } finally {
+      setRerolling(false)
+    }
   }
+
+  const speaker = currentMarker?.shot.speaker_character_id
+    ? charMap.get(currentMarker.shot.speaker_character_id)
+    : undefined
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -95,6 +151,7 @@ export function CinemaPlayer({ project, onEditShot, onUpgradeAll }: CinemaPlayer
               controls
               playsInline
               preload="metadata"
+              onTimeUpdate={handleTimeUpdate}
               src={mediaUrl(project.id, videoRel, cacheBust)}
               id="cinema-video-player"
             >
@@ -116,16 +173,49 @@ export function CinemaPlayer({ project, onEditShot, onUpgradeAll }: CinemaPlayer
             </div>
           )}
 
+          {videoRel && currentMarker && (
+            <div className="now-playing-bar" id="now-playing-bar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 1 }}>
+                <span className="badge amber mono">
+                  {currentMarker.code} (v{currentMarker.shot.version})
+                </span>
+                <p className="now-playing-dialogue">
+                  {speaker ? <strong style={{ color: 'var(--accent)' }}>{speaker.name}: </strong> : null}
+                  {currentMarker.shot.dialogue_text || currentMarker.shot.prompt_ko}
+                </p>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  id="player-reroll-shot-btn"
+                  disabled={rerolling}
+                  onClick={handleQuickReroll}
+                >
+                  <RefreshCw size={13} />
+                  {rerolling ? '재촬영 중...' : '이 샷 바로 다시 찍기'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => onEditShot(currentMarker.shot)}
+                >
+                  <Edit3 size={13} />
+                  수정
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="screen-bar">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span className="badge amber">
+              <span className="badge">
                 {selectedSource === 'master' ? '전체 마스터 합본' : `제 ${selectedChapter?.idx}장`}
               </span>
-              {videoRel && (
-                <button type="button" className="btn btn-secondary btn-sm" onClick={handleEditCurrentShot}>
-                  <Edit3 size={13} />
-                  현재 재생 샷 수정·재생성
-                </button>
+              {selectedSource === 'master' && project.master_video_path && (
+                <span className="mono" style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                  {markers.length}샷
+                </span>
               )}
             </div>
 
@@ -166,21 +256,32 @@ export function CinemaPlayer({ project, onEditShot, onUpgradeAll }: CinemaPlayer
 
           {markers.length > 0 && (
             <div className="timeline-markers scroller" aria-label="샷 타임코드 마커">
-              {markers.map(({ shot, startSec }) => (
+              {markers.map(({ shot, startSec, code }) => (
                 <button
                   key={shot.id}
+                  ref={(el) => {
+                    markerRefs.current[shot.id] = el
+                  }}
                   type="button"
-                  className={`marker-btn ${activeShotId === shot.id ? 'active' : ''}`}
+                  className={`marker-btn ${currentMarker?.shot.id === shot.id ? 'active' : ''}`}
                   onClick={() => jumpToShot(shot, startSec)}
                 >
                   <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--accent)' }}>
-                    {formatSec(startSec)} · #{String(shot.global_idx).padStart(2, '0')}
+                    {formatSec(startSec)} · {code}
                   </span>
                   <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: 150 }}>
                     {shot.dialogue_text || shot.prompt_ko}
                   </span>
                 </button>
               ))}
+            </div>
+          )}
+
+          {videoRel && (
+            <div className="shortcut-hints" aria-label="플레이어 단축키">
+              <span><span className="kbd">Space</span> 재생/일시정지</span>
+              <span><span className="kbd">←</span> / <span className="kbd">→</span> 이전·다음 샷</span>
+              <span><span className="kbd">E</span> 현재 샷 수정</span>
             </div>
           )}
         </div>

@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react'
-import { Sparkles, Play, Film, Clapperboard } from 'lucide-react'
-import { api } from '../api'
-import type { AspectRatio, EstimateData, InputMode, PresetsData, QualityTier } from '../types'
+import { Sparkles, Play, Film, Clapperboard, Trash2, FolderOpen } from 'lucide-react'
+import { api, mediaUrl } from '../api'
+import type { AspectRatio, EstimateData, InputMode, PresetsData, ProjectSummary, QualityTier } from '../types'
 
 interface CreateMovieViewProps {
   presets: PresetsData
   executionMode: 'simulator' | 'live_gpu'
+  projects: ProjectSummary[]
   onCreated: (projectId: string) => void
+  onOpenProject: (projectId: string) => void
+  onRequestDeleteProject: (project: ProjectSummary) => void
 }
 
 const SAMPLES: { label: string; mode: InputMode; style: string; text: string }[] = [
@@ -30,7 +33,20 @@ const SAMPLES: { label: string; mode: InputMode; style: string; text: string }[]
   },
 ]
 
-export function CreateMovieView({ presets, executionMode, onCreated }: CreateMovieViewProps) {
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+export function CreateMovieView({
+  presets,
+  executionMode,
+  projects,
+  onCreated,
+  onOpenProject,
+  onRequestDeleteProject,
+}: CreateMovieViewProps) {
   const [inputMode, setInputMode] = useState<InputMode>('idea')
   const [titleHint, setTitleHint] = useState('')
   const [inputText, setInputText] = useState(SAMPLES[0].text)
@@ -88,6 +104,85 @@ export function CreateMovieView({ presets, executionMode, onCreated }: CreateMov
 
   return (
     <div className="create-wrap">
+      {projects.length > 0 && (
+        <section className="library-section" aria-label="내 영화 보관함">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <h2 className="section-heading" style={{ marginBottom: 0 }}>
+              내 영화 보관함 ({projects.length})
+            </h2>
+            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+              이전 작품을 바로 열거나 아래에서 새 영화를 시작하세요
+            </span>
+          </div>
+          <div className="library-grid">
+            {projects.map((p) => (
+              <article key={p.id} className="library-card">
+                <button
+                  type="button"
+                  className="library-thumb-btn"
+                  onClick={() => onOpenProject(p.id)}
+                  aria-label={`${p.title} 열기`}
+                >
+                  {p.thumbnail_path ? (
+                    <img
+                      className="library-thumb"
+                      src={mediaUrl(p.id, p.thumbnail_path, p.updated_at)}
+                      alt={p.title}
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="shot-thumb-placeholder" style={{ height: '100%' }}>
+                      <Film size={22} />
+                    </div>
+                  )}
+                  {p.total_duration_sec > 0 && (
+                    <span className="library-duration">{formatDuration(p.total_duration_sec)}</span>
+                  )}
+                </button>
+                <div className="library-body">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <span className={`badge ${p.status === 'completed' ? 'done' : p.status === 'running' ? 'running' : p.status === 'failed' ? 'failed' : ''}`}>
+                      {p.status === 'completed'
+                        ? '완성'
+                        : p.status === 'running'
+                        ? '제작중'
+                        : p.status === 'paused'
+                        ? '일시정지'
+                        : p.status === 'failed'
+                        ? '오류'
+                        : p.status}
+                    </span>
+                    <span className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                      {p.completed_shots}/{p.shot_count || '?'}샷 · {p.aspect_ratio}
+                    </span>
+                  </div>
+                  <div className="library-title" title={p.title}>{p.title}</div>
+                  <div className="library-footer">
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onOpenProject(p.id)}
+                      id={`open-project-btn-${p.id}`}
+                    >
+                      <FolderOpen size={13} />
+                      스튜디오 열기
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      aria-label={`${p.title} 삭제`}
+                      onClick={() => onRequestDeleteProject(p)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
       <div className="create-hero">
         <h1>아이디어 한 줄로, 장편영화를 처음부터 끝까지</h1>
         <p>

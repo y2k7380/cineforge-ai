@@ -60,6 +60,21 @@ class ShotUpdateRequest(BaseModel):
     auto_translate_prompt: bool = True
 
 
+class AddShotRequest(BaseModel):
+    prompt_ko: str = Field(..., min_length=2, max_length=2000)
+    dialogue_text: str = ""
+    speaker_character_id: str | None = None
+    shot_type: str = "medium"
+    camera_motion: CameraMotion = "zoom_in"
+    duration_sec: float = Field(default=5.5, ge=2.0, le=20.0)
+    render_tier: QualityTier | None = None
+    insert_after_shot_id: str | None = None
+
+
+class ReorderShotsRequest(BaseModel):
+    shot_ids: list[str] = Field(..., min_length=1)
+
+
 class CharacterUpdateRequest(BaseModel):
     name: str | None = None
     role: str | None = None

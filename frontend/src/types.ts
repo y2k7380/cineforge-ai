@@ -172,6 +172,8 @@ export interface ProjectSummary {
   shot_count: number
   completed_shots: number
   fallback_shots: number
+  thumbnail_path: string | null
+  total_duration_sec: number
   updated_at: string
 }
 
@@ -208,6 +210,35 @@ export interface ProjectDetail {
     animatic_shots: number
   }
   logs: PipelineLog[]
+}
+
+export interface ProjectScriptData {
+  project_id: string
+  title: string
+  logline: string
+  characters: CharacterItem[]
+  scenes: {
+    chapter_idx: number
+    chapter_title: string
+    scene_id: string
+    scene_idx: number
+    title: string
+    time_of_day: string
+    mood: string
+    shots: {
+      id: string
+      code: string
+      global_idx: number
+      shot_type: string
+      camera_motion: string
+      duration_sec: number
+      prompt_ko: string
+      speaker_name: string
+      dialogue_text: string
+      version: number
+    }[]
+  }[]
+  plain_text: string
 }
 
 export interface ComfyNode {

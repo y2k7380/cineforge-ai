@@ -298,6 +298,13 @@ async def save_workflow(name: str, template: dict[str, Any], node_mappings: dict
     return await get_workflow(name)
 
 
+async def reset_workflow(name: str) -> dict[str, Any]:
+    async with get_db() as conn:
+        await conn.execute("DELETE FROM app_settings WHERE key = ?", (f"workflow:{name}",))
+        await conn.commit()
+    return await get_workflow(name)
+
+
 async def add_log(project_id: str, stage: str, message: str, level: str = "info") -> dict[str, Any]:
     ts = utc_now()
     async with get_db() as conn:
@@ -325,7 +332,9 @@ async def fetch_project_summary_list() -> list[dict[str, Any]]:
                   (SELECT COUNT(*) FROM chapters c WHERE c.project_id = p.id) AS chapter_count,
                   (SELECT COUNT(*) FROM shots s WHERE s.project_id = p.id) AS shot_count,
                   (SELECT COUNT(*) FROM shots s WHERE s.project_id = p.id AND s.status IN ('done', 'fallback')) AS completed_shots,
-                  (SELECT COUNT(*) FROM shots s WHERE s.project_id = p.id AND s.status = 'fallback') AS fallback_shots
+                  (SELECT COUNT(*) FROM shots s WHERE s.project_id = p.id AND s.status = 'fallback') AS fallback_shots,
+                  (SELECT s.keyframe_path FROM shots s WHERE s.project_id = p.id AND s.keyframe_path IS NOT NULL ORDER BY s.global_idx ASC LIMIT 1) AS thumbnail_path,
+                  COALESCE((SELECT SUM(c.duration_sec) FROM chapters c WHERE c.project_id = p.id), 0.0) AS total_duration_sec
                 FROM projects p
                 ORDER BY p.updated_at DESC
                 """

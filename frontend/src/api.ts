@@ -3,6 +3,7 @@ import type {
   EstimateData,
   PresetsData,
   ProjectDetail,
+  ProjectScriptData,
   ProjectSummary,
   QualityTier,
   WorkflowInfo,
@@ -27,7 +28,16 @@ export function mediaUrl(projectId: string, relPath: string | null | undefined, 
 }
 
 export const api = {
-  health: () => req<{ ok: boolean; execution_mode: string; ffmpeg: boolean }>('/api/health'),
+  health: () =>
+    req<{
+      ok: boolean
+      execution_mode: string
+      ffmpeg: boolean
+      ffprobe: boolean
+      font_sans_kr: boolean
+      font_serif_kr: boolean
+      active_jobs: string[]
+    }>('/api/health'),
   presets: () => req<PresetsData>('/api/presets'),
   estimate: (body: { length_preset: string; quality_tier: QualityTier; execution_mode: string }) =>
     req<EstimateData>('/api/estimate', { method: 'POST', body: JSON.stringify(body) }),
@@ -65,10 +75,13 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ template, node_mappings }),
     }),
+  resetWorkflow: (name: string) =>
+    req<WorkflowInfo>(`/api/workflows/${name}`, { method: 'DELETE' }),
   listProjects: () => req<{ projects: ProjectSummary[] }>('/api/projects'),
   createProject: (body: Record<string, unknown>) =>
     req<ProjectDetail>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
   getProject: (id: string) => req<ProjectDetail>(`/api/projects/${id}`),
+  getProjectScript: (id: string) => req<ProjectScriptData>(`/api/projects/${id}/script`),
   deleteProject: (id: string) => req<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
   startProject: (id: string) => req<{ ok: boolean }>(`/api/projects/${id}/start`, { method: 'POST' }),
   pauseProject: (id: string) => req<{ ok: boolean }>(`/api/projects/${id}/pause`, { method: 'POST' }),
@@ -84,6 +97,20 @@ export const api = {
     req<{ ok: boolean }>(`/api/projects/${projectId}/shots/${shotId}/regenerate`, {
       method: 'POST',
       body: JSON.stringify(body),
+    }),
+  rerollShot: (projectId: string, shotId: string) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}/shots/${shotId}/reroll`, { method: 'POST' }),
+  addShot: (projectId: string, sceneId: string, body: Record<string, unknown>) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}/scenes/${sceneId}/shots`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteShot: (projectId: string, shotId: string) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}/shots/${shotId}`, { method: 'DELETE' }),
+  reorderSceneShots: (projectId: string, sceneId: string, shotIds: string[]) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}/scenes/${sceneId}/reorder`, {
+      method: 'POST',
+      body: JSON.stringify({ shot_ids: shotIds }),
     }),
   updateCharacter: (projectId: string, charId: string, body: Record<string, unknown>) =>
     req<{ ok: boolean }>(`/api/projects/${projectId}/characters/${charId}`, {

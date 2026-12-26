@@ -1,6 +1,7 @@
-import { useState } from 'react'
-import { Pause, Play, Square, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react'
-import type { ProjectDetail } from '../types'
+import { useEffect, useMemo, useState } from 'react'
+import { Pause, Play, Square, RotateCcw, ChevronDown, ChevronUp, Clock } from 'lucide-react'
+import { mediaUrl } from '../api'
+import type { ProjectDetail, ShotItem } from '../types'
 
 interface PipelineProgressProps {
   project: ProjectDetail
@@ -24,6 +25,12 @@ function stageIndex(stage: string): number {
   return idx >= 0 ? idx : 0
 }
 
+function formatElapsed(sec: number): string {
+  const m = Math.floor(sec / 60)
+  const s = Math.floor(sec % 60)
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
 export function PipelineProgress({
   project,
   onPause,
@@ -32,10 +39,37 @@ export function PipelineProgress({
   onRetryFallbacks,
 }: PipelineProgressProps) {
   const [showLogs, setShowLogs] = useState(project.status === 'running')
+  const [elapsedSec, setElapsedSec] = useState(0)
   const curIdx = stageIndex(project.current_stage)
   const lastLog = project.logs[project.logs.length - 1]
   const isRunning = project.status === 'running'
   const isPausedOrFailed = ['paused', 'failed', 'cancelled', 'created'].includes(project.status)
+
+  useEffect(() => {
+    if (!isRunning) {
+      setElapsedSec(0)
+      return
+    }
+    const startMs = Date.now()
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startMs) / 1000))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [isRunning, project.id])
+
+  const latestShot = useMemo<ShotItem | null>(() => {
+    let latest: ShotItem | null = null
+    for (const ch of project.chapters) {
+      for (const sc of ch.scenes) {
+        for (const sh of sc.shots) {
+          if (sh.keyframe_path && (sh.status === 'done' || sh.status === 'fallback')) {
+            if (!latest || sh.updated_at > latest.updated_at) latest = sh
+          }
+        }
+      }
+    }
+    return latest
+  }, [project.chapters])
 
   return (
     <section className="pipeline-card" aria-label="자동 제작 진행 현황">
@@ -57,6 +91,11 @@ export function PipelineProgress({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {isRunning && (
+            <span className="badge info mono">
+              <Clock size={12} /> {formatElapsed(elapsedSec)} · {project.stats.completed_shots}/{project.stats.shots || '?'}샷
+            </span>
+          )}
           {project.stats.fallback_shots > 0 && !isRunning && (
             <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryFallbacks}>
               <RotateCcw size={13} />
@@ -98,6 +137,24 @@ export function PipelineProgress({
           {Math.round(project.progress_pct)}%
         </span>
       </div>
+
+      {isRunning && latestShot && (
+        <div className="live-preview-strip">
+          <img
+            className="live-preview-thumb"
+            src={mediaUrl(project.id, latestShot.keyframe_path, `${latestShot.version}_${latestShot.updated_at}`)}
+            alt={`최근 완성 샷 #${latestShot.global_idx}`}
+          />
+          <div style={{ minWidth: 0 }}>
+            <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--accent)' }}>
+              방금 완성 · 샷 #{String(latestShot.global_idx).padStart(2, '0')} ({latestShot.duration_sec.toFixed(1)}s)
+            </div>
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {latestShot.dialogue_text || latestShot.prompt_ko}
+            </div>
+          </div>
+        </div>
+      )}
 
       <div
         role="status"
